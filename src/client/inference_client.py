@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 LeRobot 推理客户端 (精简版)
-运行环境: 机器人侧 (Astribot SDK 环境)
+运行环境: 机器人侧 (Python 环境)
 
 通过 gRPC 连接远程推理服务器获取 action
 配置方式: Client 连接时通过 Configure() 指定模型/数据集
@@ -393,7 +393,8 @@ class InferenceClient:
             >>> from PIL import Image
             >>> img = Image.open("camera.jpg")
             >>> encoded = client.encode_image(img, "cam_left", "jpeg")
-            >>> action = client.predict(joint_positions, images=[encoded])
+            >>> # 传递给 Chunk Manager 或直接调用 predict_chunk
+            >>> # action = client.predict_chunk(joint_positions, images=[encoded])
         """
         import io
         from PIL import Image as PILImage
