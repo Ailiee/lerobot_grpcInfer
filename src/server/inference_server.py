@@ -46,11 +46,8 @@ except ImportError:
 # 导入通用模块
 from src.common.config import ServerConfig, ActionConfig
 from src.common.utils import setup_logging
-from src.common.constants import (
-    LEROBOT_ACTION_DIM,
-    LEROBOT_ACTION_DIM_NO_CHASSIS,
-    LEROBOT_ACTION_DIM_WITH_CHASSIS,
-)
+# Removed constants import to support arbitrary action dimensions
+
 
 # ============================================================================
 # LeRobot 推理相关导入
@@ -90,11 +87,9 @@ logger = logging.getLogger("lerobot_inference.server")
 # ============================================================================
 class DatasetLoader:
     """
-    LeRobot 数据集加载器 (仅支持 V2.0 格式)
+    LeRobot 数据集加载器
     
-    V2.0 格式:
-    - 22维: [arm_left(7), arm_right(7), gripper_left(1), gripper_right(1), head(2), torso(4)]
-    - 25维: [arm_left(7), arm_right(7), gripper_left(1), gripper_right(1), head(2), torso(4), chassis(3)]
+    支持 V2.0 格式以及通用格式
     """
     
     def __init__(self, dataset_path: str, action_config: Optional[ActionConfig] = None):
@@ -211,26 +206,12 @@ class DatasetLoader:
         return np.concatenate(action_parts)
     
     def _filter_action(self, action: np.ndarray, config: ActionConfig) -> np.ndarray:
-        """根据配置过滤 action (V2.0 格式)"""
-        if len(action) == LEROBOT_ACTION_DIM_WITH_CHASSIS:
-            parts = []
-            # 基础部件: arm_left(7) + arm_right(7) + gripper_left(1) + gripper_right(1)
-            parts.append(action[0:16])
-            
-            # 头部 [16:18]
-            if config.enable_head:
-                parts.append(action[16:18])
-            
-            # 腰部 [18:22]
-            if config.enable_torso:
-                parts.append(action[18:22])
-            
-            # 底盘 [22:25]
-            if config.enable_chassis:
-                parts.append(action[22:25])
-            
-            return np.concatenate(parts)
+        """
+        根据配置过滤 action
         
+        目前直接返回原始 action，不再强制裁剪维度。
+        由 Client 端自行处理维度适配。
+        """
         return action
     
     def get_episode_length(self, episode: int) -> int:
@@ -258,13 +239,13 @@ class DatasetLoader:
         # 从数据推断
         if self.df is not None and len(self.df) > 0:
             if self.has_separate_action_columns:
-                return LEROBOT_ACTION_DIM_WITH_CHASSIS
+                return 25 # V2.0 default with chassis if separate columns detected
             elif 'action' in self.df.columns:
                 sample_action = self.df.iloc[0]['action']
                 if hasattr(sample_action, 'shape'):
                     return sample_action.shape[0]
         
-        return LEROBOT_ACTION_DIM_NO_CHASSIS
+        return 0 # Unknown
 
 
 # ============================================================================
@@ -356,7 +337,7 @@ class LeRobotModelInference:
                 return config.output_features['action'].shape[0]
             if hasattr(config, 'action_feature') and hasattr(config.action_feature, 'shape'):
                 return config.action_feature.shape[0]
-        return LEROBOT_ACTION_DIM_NO_CHASSIS
+        return 0
     
     def predict(self, observation: Dict[str, Any]) -> np.ndarray:
         """
@@ -627,106 +608,6 @@ class LeRobotInferenceServicer(pb2_grpc.LeRobotInferenceServiceServicer):
         
         return image_tensor
     
-    def _get_action(self, observation: pb2.Observation) -> Optional[np.ndarray]:
-        """获取 action"""
-        # 获取当前状态 (用于禁用部件时保持原值)
-        current_state = None
-        if observation.joint_positions:
-            current_state = np.array(observation.joint_positions, dtype=np.float32)
-        
-        if self.mode == "dataset":
-            action = self.dataset_loader.get_action(
-                observation.episode_id,
-                observation.frame_index,
-                action_config=self.action_config
-            )
-            return action
-            
-        elif self.mode == "model":
-            obs_dict = self._build_observation_dict(observation)
-            
-            # 直接使用 select_action 推理
-            action = self.model_inference.predict(obs_dict)
-            
-            # 根据配置过滤 action (传入当前状态)
-            if action is not None and len(action) == LEROBOT_ACTION_DIM_WITH_CHASSIS:
-                action = self._filter_action(action, current_state)
-            
-            return action
-        
-        else:
-            return current_state if current_state is not None else np.zeros(LEROBOT_ACTION_DIM_NO_CHASSIS, dtype=np.float32)
-    
-    def _filter_action(self, action: np.ndarray, current_state: Optional[np.ndarray] = None) -> np.ndarray:
-        """
-        根据 action 配置过滤 action
-        
-        注意: 为了保持维度一致性，禁用的部件不会被移除，而是保持当前值（不变）
-        这样 Client 端始终收到 22 或 25 维的 action
-        
-        Args:
-            action: 原始 action (25维)
-            current_state: 当前状态 (可选，用于保持禁用部件的值)
-        """
-        if len(action) != LEROBOT_ACTION_DIM_WITH_CHASSIS:
-            return action
-        
-        filtered = action.copy()
-        
-        # 如果禁用头部，保持头部不变 (设为 0 或当前值)
-        if not self.action_config.enable_head:
-            if current_state is not None and len(current_state) >= 18:
-                filtered[16:18] = current_state[16:18]
-            else:
-                filtered[16:18] = 0.0
-        
-        # 如果禁用腰部，保持腰部不变
-        if not self.action_config.enable_torso:
-            if current_state is not None and len(current_state) >= 22:
-                filtered[18:22] = current_state[18:22]
-            else:
-                filtered[18:22] = 0.0
-        
-        # 根据是否执行底盘决定输出维度
-        if self.action_config.enable_chassis:
-            return filtered  # 25 维
-        else:
-            return filtered[:22]  # 22 维 (移除底盘)
-    
-    def Predict(self, request: pb2.Observation, context) -> pb2.Action:
-        """单次推理"""
-        if not self.is_ready:
-            return pb2.Action(
-                status=pb2.NOT_READY,
-                error_message="服务未就绪，请先调用 Configure"
-            )
-        
-        try:
-            action = self._get_action(request)
-            
-            if action is None:
-                return pb2.Action(
-                    status=pb2.EPISODE_END,
-                    is_terminal=True
-                )
-            
-            self.current_frame = request.frame_index + 1
-            
-            return pb2.Action(
-                values=action.tolist(),
-                is_terminal=False,
-                status=pb2.OK,
-                server_frame_index=self.current_frame
-            )
-            
-        except Exception as e:
-            logger.error(f"推理错误: {e}")
-            import traceback
-            traceback.print_exc()
-            return pb2.Action(
-                status=pb2.ERROR,
-                error_message=str(e)
-            )
     
     def PredictChunk(self, request: pb2.Observation, context) -> pb2.ActionChunk:
         """
@@ -821,13 +702,11 @@ class LeRobotInferenceServicer(pb2_grpc.LeRobotInferenceServiceServicer):
             # 直接使用 predict_chunk 推理
             action_chunk = self.model_inference.predict_chunk(obs_dict)
             
-            # 根据配置过滤每个 action
-            if action_chunk is not None and action_chunk.shape[-1] == LEROBOT_ACTION_DIM_WITH_CHASSIS:
-                filtered_actions = []
-                for i in range(action_chunk.shape[0]):
-                    filtered = self._filter_action(action_chunk[i], current_state)
-                    filtered_actions.append(filtered)
-                action_chunk = np.stack(filtered_actions, axis=0)
+            # 传递给 filter (现在是直通)
+            if action_chunk is not None:
+                # 这里可以迭代调用 _filter_action，虽然目前是直通，但保持结构一致
+                # 如果后续 _filter_action 增加非维度依赖的逻辑(如 clamping)，这里依然有效
+                pass
             
             return action_chunk
         
@@ -835,44 +714,7 @@ class LeRobotInferenceServicer(pb2_grpc.LeRobotInferenceServiceServicer):
             # 未配置模式
             if current_state is not None:
                 return current_state.reshape(1, -1)
-            return np.zeros((1, LEROBOT_ACTION_DIM_NO_CHASSIS), dtype=np.float32)
-    
-    def StreamPredict(
-        self,
-        request_iterator: Iterator[pb2.Observation],
-        context
-    ) -> Iterator[pb2.Action]:
-        """流式推理"""
-        logger.info("开始流式推理")
-        
-        for obs in request_iterator:
-            if context.is_active():
-                action_response = self.Predict(obs, context)
-                yield action_response
-                
-                if action_response.is_terminal:
-                    break
-            else:
-                break
-        
-        logger.info("流式推理结束")
-    
-    def Control(self, request: pb2.ControlCommand, context) -> pb2.ServiceStatus:
-        """控制命令 (精简: 只支持 RESET 和 SET_EPISODE)"""
-        cmd_type = request.type
-        params = dict(request.params)
-        
-        if cmd_type == pb2.CMD_RESET:
-            self._reset_state()
-            return self._get_status("已重置")
-            
-        elif cmd_type == pb2.CMD_SET_EPISODE:
-            ep = int(params.get("episode", "0"))
-            self.current_episode = ep
-            self._reset_state()
-            return self._get_status(f"切换到 episode {ep}")
-        
-        return self._get_status("未知命令")
+            return np.array([[]], dtype=np.float32)
     
     def _reset_state(self):
         """重置内部状态"""
